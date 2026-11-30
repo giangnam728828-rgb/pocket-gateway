@@ -292,6 +292,15 @@ fun ChannelEditDialog(
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                     )
+                    OutlinedTextField(
+                        value = deviceToken, onValueChange = { deviceToken = it },
+                        label = { Text("x-device-id（签到用）") },
+                        supportingText = {
+                            Text("登录 TRAE 时自动保存；签到提示 9004/9074 时填写官方客户端的设备 ID")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
                 }
 
                 if (type == ProviderType.APP_NATIVE) {

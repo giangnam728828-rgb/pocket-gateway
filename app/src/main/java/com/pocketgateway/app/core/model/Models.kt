@@ -152,6 +152,13 @@ data class Channel(
     val deviceToken: String = "",
 
     /**
+     * 同一平台内的账号编号（从 1 开始，创建后固定）。
+     * 用于区分同一客户端的多个账号，例如 WorkBuddy #1 / #2、TRAE #1。
+     * 0 表示尚未分配，加载配置时会自动补号。
+     */
+    val accountNo: Int = 0,
+
+    /**
      * OAuth 刷新令牌（仅 [ProviderType.TRAE] 使用）。
      * UserJWT 过期时用它调用 ExchangeToken 自动续期，用户无需重新登录。
      */

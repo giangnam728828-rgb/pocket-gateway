@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -43,7 +44,9 @@ import com.pocketgateway.app.PocketGatewayApp
 import com.pocketgateway.app.core.model.Channel
 import com.pocketgateway.app.core.model.ProviderType
 import com.pocketgateway.app.ui.viewmodel.GatewayViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 /** 取当前第一个 APP 直连渠道（WorkBuddy 账号）。 */
 fun currentAppChannel(vm: GatewayViewModel): Channel? =
@@ -313,7 +316,9 @@ fun TasksScreen(vm: GatewayViewModel) {
     val config by vm.config.collectAsState()
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
-    val ch = config.channels.firstOrNull { it.type == ProviderType.APP_NATIVE }
+    val accounts = config.channels.filter { it.type == ProviderType.APP_NATIVE }
+    var selectedId by remember { mutableStateOf("") }
+    val ch = accounts.firstOrNull { it.id == selectedId } ?: accounts.firstOrNull()
 
     var tasks by remember { mutableStateOf<List<WorkBuddyApi.GrowthTask>>(emptyList()) }
     var energy by remember { mutableStateOf<Long?>(null) }
@@ -321,6 +326,13 @@ fun TasksScreen(vm: GatewayViewModel) {
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
     var showAutoConfirm by remember { mutableStateOf(false) }
+    var runAll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(accounts.map { it.id }) {
+        if (accounts.none { it.id == selectedId }) {
+            selectedId = accounts.firstOrNull()?.id.orEmpty()
+        }
+    }
 
     fun reload() {
         val c = ch ?: return
@@ -345,6 +357,26 @@ fun TasksScreen(vm: GatewayViewModel) {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("成长任务", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (accounts.size > 1) {
+                    Text(
+                        "选择要操作的 WorkBuddy 账号：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        accounts.forEach { a ->
+                            val no = a.accountNo.takeIf { it > 0 } ?: (accounts.indexOf(a) + 1)
+                            if (a.id == ch?.id) {
+                                Button(onClick = { selectedId = a.id }) { Text("WorkBuddy #$no") }
+                            } else {
+                                OutlinedButton(onClick = { selectedId = a.id }) { Text("WorkBuddy #$no") }
+                            }
+                        }
+                    }
+                }
                 Text(
                     "能量 ${energy ?: "—"} · 连续签到 ${streak ?: "—"} 天",
                     style = MaterialTheme.typography.bodyMedium,
@@ -355,22 +387,20 @@ fun TasksScreen(vm: GatewayViewModel) {
                         Text(if (busy) "刷新中…" else "刷新")
                     }
                     Button(enabled = !busy && ch != null, onClick = {
-                        val c = ch ?: return@Button
-                        busy = true
-                        scope.launch {
-                            val (ok, fail, m) = WorkBuddyApi.claimAllTasks(c)
-                            msg = m
-                            tasks = WorkBuddyApi.fetchTasks(c).first
-                            busy = false
-                        }
-                    }) { Text("一键领取") }
-                    OutlinedButton(enabled = !busy && ch != null, onClick = { showAutoConfirm = true }) {
-                        Text("自动完成")
+                        runAll = false
+                        showAutoConfirm = true
+                    }) { Text("一键接取并完成") }
+                    if (accounts.size > 1) {
+                        OutlinedButton(enabled = !busy, onClick = {
+                            runAll = true
+                            showAutoConfirm = true
+                        }) { Text("全部账号执行") }
                     }
                 }
                 msg?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Text(
-                    "只能领取已完成的任务；需要真实使用行为的任务（如对话、使用专家）请到任务中心完成。",
+                    "会先接取所有未接取任务，再自动执行支持的对话/领养任务并领取奖励；" +
+                        "暂不支持的任务仍需手动完成。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -416,34 +446,62 @@ fun TasksScreen(vm: GatewayViewModel) {
     if (showAutoConfirm) {
         AlertDialog(
             onDismissRequest = { showAutoConfirm = false },
-            title = { Text("自动完成任务") },
+            title = { Text(if (runAll) "全部账号接取并完成" else "一键接取并完成") },
             text = {
                 Text(
-                    "将对可自动化的任务执行真实操作（对话、领养 Buddy 等），会消耗少量积分，" +
-                        "并可能触发上游风控。仅建议在自己的账号上低频使用。是否继续？",
+                    "将先接取所有未接取任务，再对可自动化的任务执行真实操作并领取奖励。" +
+                        "会消耗少量积分，并可能触发上游风控；仅建议在自己的账号上低频使用。是否继续？",
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     showAutoConfirm = false
-                    val c = ch ?: return@TextButton
                     busy = true
                     msg = "准备执行…"
+                    val app = ctx.applicationContext as? PocketGatewayApp
                     scope.launch {
-                        val results = TaskAutomationEngine().run(c) { progress -> msg = progress }
-                        // 把自动完成结果写入用量库，保证「用量」页统计完整
-                        val app = ctx.applicationContext as? PocketGatewayApp
-                        results.forEach { r ->
-                            app?.usageDb?.recordAutoTask(
-                                c.id, c.name, "auto_${r.code}", r.ok, r.message,
-                            )
+                        if (runAll) {
+                            var okCount = 0
+                            var total = 0
+                            accounts.forEachIndexed { idx, a ->
+                                msg = "执行 ${a.name}…"
+                                val results = TaskAutomationEngine().run(a) { p -> msg = "${a.name}：$p" }
+                                results.forEach { r ->
+                                    app?.usageDb?.recordAutoTask(
+                                        a.id, a.name, "auto_${r.code}", r.ok, r.message,
+                                    )
+                                }
+                                okCount += results.count { it.ok }
+                                total += results.size
+                                if (idx < accounts.size - 1) delay(Random.nextLong(3000, 7000))
+                            }
+                            msg = "全部账号完成：成功 $okCount / $total"
+                        } else {
+                            val c = ch
+                            if (c == null) {
+                                msg = "没有可用的 WorkBuddy 账号"
+                            } else {
+                                val results = TaskAutomationEngine().run(c) { p -> msg = p }
+                                results.forEach { r ->
+                                    app?.usageDb?.recordAutoTask(
+                                        c.id, c.name, "auto_${r.code}", r.ok, r.message,
+                                    )
+                                }
+                                val manual = tasks.count { t ->
+                                    !t.claimed && !t.locked && t.accepted && !t.claimable &&
+                                        !TaskActionRegistry.canAuto(t.code)
+                                }
+                                msg = if (results.isEmpty()) "没有可自动执行的任务"
+                                else "成功 ${results.count { it.ok }} / ${results.size}" +
+                                    if (manual > 0) "，另有 $manual 个任务需手动完成" else ""
+                            }
                         }
-                        msg = if (results.isEmpty()) "没有可自动执行的任务"
-                        else "自动完成：成功 ${results.count { it.ok }} / ${results.size}"
-                        tasks = WorkBuddyApi.fetchTasks(c).first
-                        val (e, s) = WorkBuddyApi.fetchEnergy(c)
-                        energy = e
-                        streak = s
+                        ch?.let { c ->
+                            tasks = WorkBuddyApi.fetchTasks(c).first
+                            val (e, s) = WorkBuddyApi.fetchEnergy(c)
+                            energy = e
+                            streak = s
+                        }
                         busy = false
                     }
                 }) { Text("开始") }

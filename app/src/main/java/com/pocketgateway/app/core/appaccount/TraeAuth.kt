@@ -44,6 +44,8 @@ data class TraeCredential(
     val uid: String = "",
     val region: String = "CN",
     val expiresAt: String = "",
+    /** 登录时使用的设备 ID，签到接口 claim 需要。 */
+    val deviceId: String = "",
 )
 
 /** 一次登录会话：授权链接 + 本机回调监听。 */
@@ -51,6 +53,7 @@ data class TraeLoginSession(
     val authUrl: String,
     val port: Int,
     val traceId: String,
+    val deviceId: String,
     internal val callback: CompletableDeferred<Map<String, String>>,
 )
 
@@ -145,7 +148,13 @@ object TraeAuth {
             "$k=" + URLEncoder.encode(v, "UTF-8")
         }
 
-        TraeLoginSession(authUrl = authUrl, port = port, traceId = traceId, callback = callback)
+        TraeLoginSession(
+            authUrl = authUrl,
+            port = port,
+            traceId = traceId,
+            deviceId = deviceId,
+            callback = callback,
+        )
     }
 
     /** 等待浏览器回调并换取凭证（最多等 4 分钟）。 */
@@ -154,7 +163,7 @@ object TraeAuth {
             runCatching {
                 val params = withTimeoutOrNull(240_000) { session.callback.await() }
                     ?: throw IllegalStateException("登录超时：请重新发起 TRAE 登录")
-                parseCallback(params)
+                parseCallback(params, session.deviceId)
             }
         }
 
@@ -218,6 +227,7 @@ object TraeAuth {
             apiKey = cred.token,
             refreshToken = cred.refreshToken,
             appKind = cred.uid,
+            deviceToken = cred.deviceId,
             models = models,
         )
     }
@@ -258,7 +268,7 @@ object TraeAuth {
         }.toMap()
     }
 
-    private fun parseCallback(params: Map<String, String>): TraeCredential {
+    private fun parseCallback(params: Map<String, String>, deviceId: String): TraeCredential {
         val userJwt = params["userJwt"]?.let { raw ->
             runCatching { AppJson.parseToJsonElement(raw).jsonObject }.getOrNull()
         }
@@ -289,7 +299,7 @@ object TraeAuth {
             throw IllegalStateException("授权未返回有效凭证（可能取消了授权）")
         }
         if (uid.isBlank()) uid = uidFromJwt(token)
-        return TraeCredential(token, refresh, uid, region, expiresAt)
+        return TraeCredential(token, refresh, uid, region, expiresAt, deviceId)
     }
 
     // ---------- ExchangeToken ----------

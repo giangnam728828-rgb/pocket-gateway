@@ -492,6 +492,10 @@ object WorkBuddyApi {
     suspend fun dailyCheckin(ch: Channel): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val base = resolveBase(ch)
         val (code, text) = request(ch, base + checkinPath(ch), "POST", "{}")
+        val already = text.contains("已签到") ||
+            text.contains("already", ignoreCase = true) ||
+            text.contains("already_checked", ignoreCase = true)
+        if (already) return@withContext true to "今日已签到"
         if (code !in 200..299) return@withContext false to "HTTP $code：${text.take(120)}"
         if (unwrap(text) == null) return@withContext false to "签到失败：${text.take(120)}"
         true to "签到成功"

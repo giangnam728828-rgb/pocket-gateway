@@ -41,6 +41,8 @@ import java.util.concurrent.ConcurrentHashMap
 object TraeApi {
 
     const val BASE = "https://trae-api-cn.mchost.guru"
+    private const val API_HOST = "https://api.trae.cn"
+    private const val CHECKIN_BASE = "$API_HOST/trae/api/v2/ug/checkin_credits"
     private const val REMOTE = "$BASE/api/remote/v1"
     private const val MODELS_URL =
         "$REMOTE/models?functions=solo_agent_remote%2Csolo_work_remote%2Csolo_design_remote&show_custom_model=true"
@@ -65,6 +67,86 @@ object TraeApi {
         /** 是否收到上游 done 事件（正常结束）。 */
         val completed: Boolean = false,
     )
+
+    // ---------- 每日签到 ----------
+
+    /**
+     * TRAE 每日签到：先查 status，未签到再 claim。
+     * claim 必须带 x-device-id，设备 ID 来自 OAuth 登录时生成的 device_id。
+     */
+    suspend fun dailyCheckin(ch: Channel): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (ch.apiKey.isBlank()) return@withContext false to "TRAE 未登录"
+        val riskWait = TraeGuard.riskRemaining(ch)
+        if (riskWait > 0) {
+            return@withContext false to "TRAE 风控冷却中（${riskWait / 1000}s 后重试）"
+        }
+        TraeGuard.paceBackground(ch)
+
+        val status = checkinPost("$CHECKIN_BASE/status", ch)
+        if (status.status !in 200..299) {
+            return@withContext false to "签到状态查询失败：HTTP ${status.status} ${status.body.take(120)}"
+        }
+        val statusRoot = runCatching {
+            val root = AppJson.parseToJsonElement(status.body) as? JsonObject
+            (root?.get("data") as? JsonObject) ?: root
+        }.getOrNull()
+        val statusCode = statusRoot?.string("code")?.toIntOrNull() ?: 0
+        if (statusCode != 0) {
+            return@withContext false to "签到状态异常：${status.body.take(120)}"
+        }
+        val checked = (statusRoot?.boolValue("checked_in", false) ?: false) ||
+            (statusRoot?.boolValue("did_checked_in", false) ?: false)
+        if (checked) return@withContext true to "今日已签到"
+
+        if (ch.deviceToken.isBlank()) {
+            return@withContext false to "缺少设备 ID：请重新登录 TRAE 后再签到"
+        }
+
+        val claim = checkinPost("$CHECKIN_BASE/claim", ch)
+        val claimRoot = runCatching {
+            val root = AppJson.parseToJsonElement(claim.body) as? JsonObject
+            (root?.get("data") as? JsonObject) ?: root
+        }.getOrNull()
+        val claimCode = claimRoot?.string("code")?.toIntOrNull() ?: claim.status
+        val message = claimRoot?.string("message") ?: claim.body.take(120)
+        return@withContext when {
+            claim.status in 200..299 && claimCode == 0 -> true to "签到成功"
+            claimCode == 9004 || claimCode == 9074 ->
+                false to "签到失败：设备 ID 无效（$claimCode），请重新登录 TRAE 或填写官方客户端设备 ID"
+            else -> false to "签到失败：$message"
+        }
+    }
+
+    private fun checkinPost(url: String, ch: Channel): HttpResult {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            doOutput = true
+            setRequestProperty("Authorization", "Cloud-IDE-JWT ${ch.apiKey.trim()}")
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Accept", "application/json")
+            if (ch.deviceToken.isNotBlank()) {
+                setRequestProperty("x-device-id", ch.deviceToken.trim())
+            }
+            if (ch.appKind.isNotBlank()) {
+                setRequestProperty("x-user-id", ch.appKind.trim())
+            }
+            setRequestProperty("X-User-Region", "CN")
+            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("Origin", "https://solo.trae.cn")
+            setRequestProperty("Referer", "https://solo.trae.cn/")
+            outputStream.use { it.write("""{"req_source":1}""".toByteArray(Charsets.UTF_8)) }
+        }
+        return try {
+            val code = conn.responseCode
+            HttpResult(code, readText(conn, code), retryAfterMs(conn))
+        } catch (e: Exception) {
+            HttpResult(-1, e.message ?: "网络错误")
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
 
     // ---------- 模型 ----------
 

@@ -1,6 +1,7 @@
 package com.pocketgateway.app.core.appaccount.task
 
 import com.pocketgateway.app.core.appaccount.WorkBuddyApi
+import com.pocketgateway.app.core.gateway.WorkBuddyGuard
 import com.pocketgateway.app.core.model.Channel
 import kotlinx.coroutines.delay
 import kotlin.random.Random
@@ -26,15 +27,20 @@ private class ChatAction(
 ) : TaskAction {
     override suspend fun execute(ch: Channel): Pair<Boolean, String> {
         val model = ch.models.firstOrNull { it.isNotBlank() }?.replace("\"", "") ?: "glm-5.2"
-        var okCount = 0
-        for (i in 1..times) {
-            if (i > 1) delay(Random.nextLong(3000, 7000))
-            val body = """{"model":"$model","messages":[{"role":"user","content":"你好"}],"stream":true}"""
-            val (code, _) = WorkBuddyApi.chatStream(ch, body, 120_000)
-            if (code !in 200..299) return false to "对话失败：HTTP $code"
-            okCount++
+        val lease = WorkBuddyGuard.leaseChat(ch)
+        try {
+            var okCount = 0
+            for (i in 1..times) {
+                if (i > 1) delay(Random.nextLong(3000, 7000))
+                val body = """{"model":"$model","messages":[{"role":"user","content":"你好"}],"stream":true}"""
+                val (code, _) = WorkBuddyApi.chatStream(ch, body, 120_000)
+                if (code !in 200..299) return false to "对话失败：HTTP $code"
+                okCount++
+            }
+            return true to "已完成 $okCount 次对话"
+        } finally {
+            lease.release()
         }
-        return true to "已完成 $okCount 次对话"
     }
 }
 
@@ -43,10 +49,15 @@ private object ModelChatAction : TaskAction {
     override val codes: Set<String> = setOf("Model_chat_GLM5.2")
 
     override suspend fun execute(ch: Channel): Pair<Boolean, String> {
-        WorkBuddyApi.reportChatActivity(ch, "glm-5.2", "GLM-5.2")
-        val body = """{"model":"glm-5.2","messages":[{"role":"user","content":"你好"}],"stream":true}"""
-        val (code, _) = WorkBuddyApi.chatStream(ch, body, 120_000)
-        return if (code in 200..299) true to "已使用 GLM-5.2 对话" else false to "对话失败：HTTP $code"
+        val lease = WorkBuddyGuard.leaseChat(ch)
+        try {
+            WorkBuddyApi.reportChatActivity(ch, "glm-5.2", "GLM-5.2")
+            val body = """{"model":"glm-5.2","messages":[{"role":"user","content":"你好"}],"stream":true}"""
+            val (code, _) = WorkBuddyApi.chatStream(ch, body, 120_000)
+            return if (code in 200..299) true to "已使用 GLM-5.2 对话" else false to "对话失败：HTTP $code"
+        } finally {
+            lease.release()
+        }
     }
 }
 

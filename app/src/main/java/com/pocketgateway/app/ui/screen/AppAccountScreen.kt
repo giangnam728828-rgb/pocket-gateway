@@ -62,6 +62,7 @@ import com.pocketgateway.app.core.model.ChannelPreset
 import com.pocketgateway.app.core.model.ProviderPresets
 import com.pocketgateway.app.core.model.ProviderType
 import com.pocketgateway.app.ui.viewmodel.GatewayViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -196,16 +197,29 @@ fun AppAccountScreen(vm: GatewayViewModel) {
                     OutlinedButton(enabled = appCh != null && !loadingInfo, onClick = { reloadInfo() }) {
                         Text(if (loadingInfo) "刷新中…" else "刷新积分")
                     }
-                    OutlinedButton(enabled = appCh != null && !busy, onClick = {
-                        val c = appCh ?: return@OutlinedButton
-                        busy = true
-                        scope.launch {
-                            val (ok, m) = WorkBuddyApi.dailyCheckin(c)
-                            status = m
-                            info = WorkBuddyApi.fetchAccount(c)
-                            busy = false
-                        }
-                    }) { Text("一键签到") }
+                    OutlinedButton(
+                        enabled = (appAccounts.isNotEmpty() || traeAccounts.isNotEmpty()) && !busy,
+                        onClick = {
+                            busy = true
+                            scope.launch {
+                                val lines = mutableListOf<String>()
+                                for (c in appAccounts) {
+                                    val (ok, m) = WorkBuddyApi.dailyCheckin(c)
+                                    lines += (if (ok) "✅ " else "⚠️ ") + "${c.name}：$m"
+                                    delay(1200)
+                                }
+                                for (c in traeAccounts) {
+                                    val (ok, m) = TraeApi.dailyCheckin(c)
+                                    lines += (if (ok) "✅ " else "⚠️ ") + "${c.name}：$m"
+                                    delay(1200)
+                                }
+                                status = if (lines.isEmpty()) "没有可签到的账号"
+                                else lines.joinToString("\n")
+                                appCh?.let { info = WorkBuddyApi.fetchAccount(it) }
+                                busy = false
+                            }
+                        },
+                    ) { Text("一键签到（全部账号）") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(enabled = appCh != null && !diagnosing, onClick = {
@@ -546,7 +560,7 @@ fun AppAccountScreen(vm: GatewayViewModel) {
                                 )
                                 Text(
                                     "${accountTypeShort(ch)} #${
-                                        if (ch.type == ProviderType.TRAE) {
+                                        ch.accountNo.takeIf { it > 0 } ?: if (ch.type == ProviderType.TRAE) {
                                             traeAccounts.indexOf(ch) + 1
                                         } else {
                                             appAccounts.indexOf(ch) + 1
@@ -618,7 +632,8 @@ fun AppAccountScreen(vm: GatewayViewModel) {
                             AccountRowItem(
                                 ch = ch,
                                 typeLabel = "WorkBuddy",
-                                accountIndex = appAccounts.indexOf(ch) + 1,
+                                accountIndex = ch.accountNo.takeIf { it > 0 }
+                                    ?: (appAccounts.indexOf(ch) + 1),
                                 pinned = config.accountMode == AccountMode.SINGLE &&
                                     config.preferredAccountId == ch.id,
                                 onPin = {
@@ -644,7 +659,8 @@ fun AppAccountScreen(vm: GatewayViewModel) {
                             AccountRowItem(
                                 ch = ch,
                                 typeLabel = "WorkBuddy",
-                                accountIndex = appAccounts.indexOf(ch) + 1,
+                                accountIndex = ch.accountNo.takeIf { it > 0 }
+                                    ?: (appAccounts.indexOf(ch) + 1),
                                 pinned = config.accountMode == AccountMode.SINGLE &&
                                     config.preferredAccountId == ch.id,
                                 onPin = {
@@ -670,7 +686,8 @@ fun AppAccountScreen(vm: GatewayViewModel) {
                             AccountRowItem(
                                 ch = ch,
                                 typeLabel = "TRAE",
-                                accountIndex = traeAccounts.indexOf(ch) + 1,
+                                accountIndex = ch.accountNo.takeIf { it > 0 }
+                                    ?: (traeAccounts.indexOf(ch) + 1),
                                 pinned = config.accountMode == AccountMode.SINGLE &&
                                     config.preferredAccountId == ch.id,
                                 onPin = {

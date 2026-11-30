@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.pocketgateway.app.core.model.Channel
 import com.pocketgateway.app.core.model.GatewayConfig
+import com.pocketgateway.app.core.model.ProviderType
 import com.pocketgateway.app.util.AppJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,7 +55,13 @@ class ConfigStore(private val context: Context) {
                     AppJson.decodeFromString<GatewayConfig>(it)
                 }
             }.getOrNull()
-            _config.value = normalize(stored ?: GatewayConfig())
+            val base = stored ?: GatewayConfig()
+            val normalized = normalize(base)
+            _config.value = normalized
+            // 账号编号 / 名称后缀只在首次归一化时落库一次，之后保持稳定
+            if (stored != null && normalized != stored) {
+                runCatching { persist(normalized) }
+            }
             _ready.value = true
         }
     }
@@ -65,23 +72,32 @@ class ConfigStore(private val context: Context) {
      * 导致 404 / 302（旧版曾把 baseUrl 存空或存成其它域）。
      */
     private fun normalize(cfg: GatewayConfig): GatewayConfig {
+        val usedNos = mutableMapOf<ProviderType, MutableSet<Int>>()
         val fixed = cfg.channels.map { ch ->
             var out = ch
             when {
-                ch.type == com.pocketgateway.app.core.model.ProviderType.APP_NATIVE -> {
+                ch.type == ProviderType.APP_NATIVE -> {
                     val global = ch.baseUrl.contains("workbuddy.ai", true) || ch.name.contains("国际")
                     val base = if (global) "https://www.workbuddy.ai" else "https://copilot.tencent.com"
                     if (ch.baseUrl != base) out = out.copy(baseUrl = base)
                 }
-                ch.type == com.pocketgateway.app.core.model.ProviderType.TRAE && ch.baseUrl.isBlank() ->
+                ch.type == ProviderType.TRAE && ch.baseUrl.isBlank() ->
                     out = out.copy(baseUrl = "https://trae-api-cn.mchost.guru")
             }
 
-            // 同一客户端可能有多个账号：旧渠道名没有区分标识时，补一次稳定的 ID 后缀。
-            // 只追加一次（名称里已有 ID: 或该后缀时跳过），不会反复改用户名称。
-            if (out.type == com.pocketgateway.app.core.model.ProviderType.APP_NATIVE ||
-                out.type == com.pocketgateway.app.core.model.ProviderType.TRAE
-            ) {
+            if (isAppChannel(out)) {
+                // 同一平台内分配稳定编号（已有编号保留；重复/缺失才补号）
+                val set = usedNos.getOrPut(out.type) { mutableSetOf() }
+                var no = out.accountNo
+                if (no <= 0 || !set.add(no)) {
+                    var n = 1
+                    while (n in set) n++
+                    no = n
+                    set.add(n)
+                }
+                if (out.accountNo != no) out = out.copy(accountNo = no)
+
+                // 旧渠道名没有区分标识时，补一次稳定的 ID 后缀
                 val identity = out.appKind.ifBlank { out.apiKey.takeLast(6) }
                 if (identity.length >= 4) {
                     val suffix = identity.takeLast(6)
@@ -89,11 +105,19 @@ class ConfigStore(private val context: Context) {
                         out = out.copy(name = "${out.name} · ID:$suffix")
                     }
                 }
+
+                // 名称里补账号编号（例如 WorkBuddy #1），所有界面都能直接看到
+                if (!out.name.contains("#$no")) {
+                    out = out.copy(name = "${out.name} #$no")
+                }
             }
             out
         }
         return if (fixed == cfg.channels) cfg else cfg.copy(channels = fixed)
     }
+
+    private fun isAppChannel(ch: Channel): Boolean =
+        ch.type == ProviderType.APP_NATIVE || ch.type == ProviderType.TRAE
 
     /** 等待初始化完成。 */
     suspend fun awaitReady() {
@@ -125,9 +149,27 @@ class ConfigStore(private val context: Context) {
     // ---- 渠道快捷操作 ----
 
     suspend fun upsertChannel(channel: Channel) = update { cfg ->
+        val isNew = cfg.channels.none { it.id == channel.id }
+        var toSave = channel
+        if (isAppChannel(channel) && (channel.accountNo <= 0 || isNew)) {
+            val used = cfg.channels
+                .filter { it.type == channel.type && it.id != channel.id }
+                .map { it.accountNo }
+                .toMutableSet()
+            var no = channel.accountNo
+            if (no <= 0) {
+                var n = 1
+                while (n in used) n++
+                no = n
+            }
+            toSave = toSave.copy(accountNo = no)
+            if (!toSave.name.contains("#$no")) {
+                toSave = toSave.copy(name = "${toSave.name} #$no")
+            }
+        }
         val list = cfg.channels.toMutableList()
-        val idx = list.indexOfFirst { it.id == channel.id }
-        if (idx >= 0) list[idx] = channel else list.add(channel)
+        val idx = list.indexOfFirst { it.id == toSave.id }
+        if (idx >= 0) list[idx] = toSave else list.add(toSave)
         cfg.copy(channels = list)
     }
 
@@ -145,6 +187,6 @@ class ConfigStore(private val context: Context) {
 
     suspend fun importJson(json: String): Result<Unit> = runCatching {
         val parsed = AppJson.decodeFromString<GatewayConfig>(json)
-        replace(parsed)
+        replace(normalize(parsed))
     }
 }
